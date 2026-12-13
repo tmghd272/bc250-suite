@@ -42,6 +42,7 @@
 #include <BLEUtils.h>
 #include <BLE2902.h>
 #include <WiFi.h>
+#include <esp_wifi.h>
 #include <WebServer.h>
 #include <Preferences.h>
 #include <ESPmDNS.h>
@@ -57,6 +58,22 @@
 
 #define AP_SSID           "BC250-ARGB-Direct"
 #define AP_PASSWORD        "argbfans"   // min 8 chars, edit this
+
+// ---- Radio tuning: keep the ESP32 quiet inside the case (next to the BC-250 WiFi antennas) ----
+// TX power applies to AP and STA together. Hardware default is ~19.5 dBm. The value used at boot comes
+// from flash (set it from the web panel, "Radio TX Power"); this is only the fallback before anything is saved.
+// Too low can drop the router link (STA) - if that happens, step up one notch.
+#define WIFI_TX_POWER_DEFAULT  WIFI_POWER_11dBm
+int8_t txPowerQ = (int8_t)WIFI_TX_POWER_DEFAULT; // current value in 0.25 dBm units (44 = 11 dBm)
+// Allowed values, in 0.25 dBm units: -1, 2, 5, 7, 8.5, 11, 13, 15, 17, 18.5, 19, 19.5 dBm
+const int8_t TX_OPTIONS[] = { -4, 8, 20, 28, 34, 44, 52, 60, 68, 74, 76, 78 };
+bool txPowerValid(int v) {
+  for (uint8_t i = 0; i < sizeof(TX_OPTIONS); i++) if (TX_OPTIONS[i] == v) return true;
+  return false;
+}
+void applyTxPower() { WiFi.setTxPower((wifi_power_t)txPowerQ); }
+#define AP_BEACON_MS       300   // default 100; must be a multiple of 100
+#define AP_MAX_CLIENTS     1     // only the BC-250 connects to the AP
 
 #define TEMP_MIN 30.0    // deg C mapped to "cool" end of Thermal gradient
 #define TEMP_MAX 80.0    // deg C mapped to "hot" end of Thermal gradient
@@ -361,6 +378,18 @@ void rebuildPaletteLUT() {
   }
 }
 
+// ---------------- AP start with low-noise radio settings ----------------
+void startAccessPoint() {
+  WiFi.softAP(AP_SSID, AP_PASSWORD, 1, 0, AP_MAX_CLIENTS);
+  applyTxPower();
+  esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20); // narrowest channel = least RF footprint
+  wifi_config_t apCfg;
+  if (esp_wifi_get_config(WIFI_IF_AP, &apCfg) == ESP_OK) {
+    apCfg.ap.beacon_interval = AP_BEACON_MS;        // fewer beacons while idle
+    esp_wifi_set_config(WIFI_IF_AP, &apCfg);
+  }
+}
+
 // ---------------- WiFi / BLE exclusion state machine ----------------
 
 void wifiSuspendAll(bool rememberStaState) {
@@ -372,7 +401,7 @@ void wifiSuspendAll(bool rememberStaState) {
 }
 
 void wifiResumeAll() {
-  WiFi.softAP(AP_SSID, AP_PASSWORD);
+  startAccessPoint();
   dnsServer.start(DNS_PORT, "*", WiFi.softAPIP());
   if (staCredsSet && staWasConnectedBeforeBLE) {
     WiFi.begin(staSSID.c_str(), staPass.c_str());
@@ -487,6 +516,16 @@ void handleCommand(String cmd) {
       staWasConnectedBeforeBLE = true;
     }
   }
+  else if (type == "TXPOWER") {
+    // format: TXPOWER,<value in 0.25 dBm units>  e.g. TXPOWER,44 = 11 dBm. Only values from TX_OPTIONS are accepted.
+    int v = rest.toInt();
+    if (txPowerValid(v)) {
+      txPowerQ = (int8_t)v;
+      prefs.putInt("txpwr", v);
+      applyTxPower();
+      Serial.print("[WIFI] TX power set to (0.25 dBm units): "); Serial.println(v);
+    }
+  }
   else if (type == "WIFIOFF") {
     // Deliberately drop the router connection. AP is untouched - it keeps
     // broadcasting regardless, so this can never strand the device unreachable.
@@ -549,11 +588,12 @@ void handleCommand(String cmd) {
 // ---------------- Simple HTTP control page for AP/STA (Web Bluetooth won't work here) ----------------
 const char HTTP_PAGE[] PROGMEM = R"HTML(
 <!DOCTYPE html><html><head><meta name=viewport content="width=device-width,initial-scale=1">
-<title>BC-250 Recovery Console</title>
+<title>ARGB ESP32 Recovery Console</title>
 <style>
 body{background:#0d0f0d;color:#e9e6da;font-family:-apple-system,sans-serif;padding:20px;max-width:440px;margin:auto}
 h2{color:#ffb000;font-size:18px} .sub{color:#8d8f85;font-size:12px;margin-bottom:20px}
 label{display:block;margin-top:16px;font-size:11px;text-transform:uppercase;letter-spacing:0.05em;color:#8d8f85}
+select{width:100%;box-sizing:border-box;background:#1a1c19;border:1px solid #444;color:#e9e6da;padding:8px;border-radius:6px;margin-top:4px}
 input[type=text],input[type=password],input[type=file]{width:100%;box-sizing:border-box;background:#1a1c19;border:1px solid #444;color:#e9e6da;padding:8px;border-radius:6px;margin-top:4px}
 button{background:#3a3c37;color:#e9e6da;border:1px solid #000;padding:10px 14px;margin:4px 4px 4px 0;border-radius:8px;cursor:pointer;font-size:13px}
 button.danger{background:#4a2a26;color:#ffb0a3}
@@ -561,7 +601,7 @@ button.primary{background:#2a4a3e;color:#7ee8c0}
 .status{font-size:12px;color:#7ee8c0;margin-top:8px;min-height:16px}
 .card{background:#161815;border:1px solid #2a2c28;border-radius:10px;padding:14px 16px;margin-top:16px}
 </style></head><body>
-<h2>BC-250 Recovery Console</h2>
+<h2>ARGB ESP32 Recovery Console</h2>
 <div class="sub">Always-on management page, independent of the main ARGB panel. If a flash goes bad or the main panel breaks, this stays reachable via the AP hotspot (192.168.4.1) or the router IP.</div>
 
 <div class="card">
@@ -580,6 +620,26 @@ button.primary{background:#2a4a3e;color:#7ee8c0}
 </div>
 
 <div class="card">
+  <label>Radio TX Power</label>
+  <select id=txp onchange="setTx()">
+    <option value="-4">-1 dBm (minimum)</option>
+    <option value="8">2 dBm</option>
+    <option value="20">5 dBm</option>
+    <option value="28">7 dBm</option>
+    <option value="34">8.5 dBm</option>
+    <option value="44">11 dBm (default)</option>
+    <option value="52">13 dBm</option>
+    <option value="60">15 dBm</option>
+    <option value="68">17 dBm</option>
+    <option value="74">18.5 dBm</option>
+    <option value="76">19 dBm</option>
+    <option value="78">19.5 dBm (maximum)</option>
+  </select>
+  <div class="sub" style="margin:8px 0 0">Applies to both the hotspot and the router link and is saved across reboots. Lower power means less interference but a shorter range - if the router link drops, step up.</div>
+  <div class="status" id=txStatus></div>
+</div>
+
+<div class="card">
   <label>Device</label>
   <button onclick="if(confirm('Restart the ESP32?'))cmd('RESTART')">Restart</button>
   <button class="danger" onclick="if(confirm('Factory reset? This clears saved colors/effect, system mode, and WiFi credentials.'))cmd('RESET')">Factory Reset</button>
@@ -587,6 +647,7 @@ button.primary{background:#2a4a3e;color:#7ee8c0}
 
 <script>
 function cmd(c){ return fetch('/cmd?c='+encodeURIComponent(c)); }
+function setTx(){ cmd('TXPOWER,'+document.getElementById('txp').value); }
 function connectRouter(){
   const s=document.getElementById('ssid').value, p=document.getElementById('pass').value;
   if(!s){alert('Enter a network name');return;}
@@ -597,6 +658,8 @@ async function pollStatus(){
   try{
     const res=await fetch('/wifistatus',{cache:'no-store'});
     const s=await res.json();
+    if(!window.txInit && s.txPower!==undefined){ document.getElementById('txp').value=String(s.txPower); window.txInit=true; }
+    document.getElementById('txStatus').textContent = s.staConnected ? ('Router signal: '+s.staRssi+' dBm') : 'Router: not connected';
     document.getElementById('wifiStatus').textContent = s.staConnected
       ? ('Router: '+s.staSsid+' ('+s.staIp+')  ·  AP: '+s.apClients+' client(s)')
       : ('Router: not connected  ·  AP: "'+s.apSsid+'" active, '+s.apClients+' client(s)');
@@ -631,6 +694,8 @@ void setupWebServer() {
     j += "\"staConnected\":" + String(staConnected ? "true" : "false") + ",";
     j += "\"staSsid\":\"" + (staConnected ? WiFi.SSID() : String("")) + "\",";
     j += "\"staIp\":\"" + (staConnected ? WiFi.localIP().toString() : String("")) + "\",";
+    j += "\"txPower\":" + String((int)txPowerQ) + ",";
+    j += "\"staRssi\":" + String(staConnected ? (int)WiFi.RSSI() : 0) + ",";
     j += "\"sysMode\":\"" + String(systemMode == SYSMODE_E131 ? "E131" : "NATIVE") + "\",";
     j += "\"e131Live\":" + String((systemMode == SYSMODE_E131 && e131Age < E131_STALE_MS) ? "true" : "false");
     j += "}";
@@ -678,9 +743,11 @@ void setup() {
   staSSID = prefs.getString("ssid", "");
   staPass = prefs.getString("pass", "");
   staCredsSet = staSSID.length() > 0;
+  int savedTx = prefs.getInt("txpwr", (int)WIFI_TX_POWER_DEFAULT);
+  txPowerQ = txPowerValid(savedTx) ? (int8_t)savedTx : (int8_t)WIFI_TX_POWER_DEFAULT;
 
   WiFi.mode(WIFI_AP_STA);
-  WiFi.softAP(AP_SSID, AP_PASSWORD);
+  startAccessPoint();
   Serial.print("[WIFI] AP started: "); Serial.println(AP_SSID);
   Serial.print("[WIFI] AP IP: "); Serial.println(WiFi.softAPIP());
 
@@ -694,6 +761,7 @@ void setup() {
   WiFi.onEvent([](WiFiEvent_t event) {
     if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
       Serial.print("[WIFI] STA got IP: "); Serial.println(WiFi.localIP());
+      applyTxPower(); // keep the chosen TX power after the router link comes up
       MDNS.end();
       if (MDNS.begin("bc250-argb")) {
         Serial.println("[MDNS] Re-announced on new STA interface - bc250-argb.local should resolve now");
@@ -748,9 +816,15 @@ void setup() {
   BLEAdvertising *pAdvertising = BLEDevice::getAdvertising();
   pAdvertising->addServiceUUID(SERVICE_UUID);
   pAdvertising->setScanResponse(true);
+  pAdvertising->setMinInterval(0xA0); // 100 ms (units of 0.625 ms), default is ~20-40 ms
+  pAdvertising->setMaxInterval(0x140); // 200 ms
+  esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_ADV, ESP_PWR_LVL_N3);     // -3 dBm advertising
+  esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_DEFAULT, ESP_PWR_LVL_N3); // -3 dBm connected
   BLEDevice::startAdvertising();
   bleAdvertising = true;
 
+  applyTxPower(); // re-apply after STA + BLE have started
+  Serial.print("[WIFI] TX power (0.25 dBm units): "); Serial.println((int)WiFi.getTxPower());
   Serial.println("Setup complete.");
 }
 
