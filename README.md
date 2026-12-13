@@ -61,7 +61,7 @@ To remove it later:
 
 1. Flash `bc250_argb_ble.ino` via Arduino IDE (ESP32 board support required)
 2. Partition scheme: **"Huge APP (3MB No OTA/1MB SPIFFS)"** — no OTA slot, maximizes code space. Firmware updates are USB-only; the recovery web console (WiFi AP, `192.168.4.1`) still works independently for router/mode/reset access
-3. First boot creates a WiFi AP (`bc250-argb`) for initial setup; can also join your router via the panel or recovery console
+3. First boot creates a WiFi AP for initial setup — SSID `BC250-ARGB-Direct`, default password `argbfans` (change it via `AP_PASSWORD` in the firmware). Once connected, open `192.168.4.1`, or `http://bc250-argb.local` (also works on your home network after joining your router via the panel or recovery console)
 
 ## Panel setup
 
